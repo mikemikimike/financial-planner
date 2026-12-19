@@ -183,6 +183,7 @@ def test_fake_transcripts_cover_tools_followup_errors_and_refusal(harness):
     state.followup_answer = "Last year was lower."
     ask(person, "How does that compare to last year?", conversation_id=conversation.pk, sleep=lambda _s: None)
     assert state.session_messages[-1] == "How does that compare to last year?"
+    assert "How much did we spend?" not in str(state.session_contexts[-1])
 
     state.pending_tool_calls = [[{"call_id": "call-err", "name": "not_a_real_tool", "args": {}}]]
     state.need_tool = True
@@ -872,6 +873,12 @@ def test_follow_up_opens_a_new_session_after_the_member_s_setup_changes(harness,
     assert len(state.session_creates) == creates_before + 1
     conversation.refresh_from_db()
     assert conversation.harness_session_id and conversation.harness_session_id != old_session
+    if change is _household_consent_lapses:
+        assert "First question" not in str(state.session_creates[-1])
+        assert "synthetic-ok" not in str(state.session_creates[-1])
+    else:
+        assert "First question" in str(state.session_creates[-1]["context"])
+        assert "synthetic-ok" in str(state.session_creates[-1]["context"])
     if change is _switch_to_local_chat:
         assert state.session_creates[-1].get("backend") == "local"
         assert conversation.backend == "local"
@@ -1037,3 +1044,78 @@ def test_fresh_popover_send_starts_a_new_thread_even_if_latest_is_full(harness, 
     assert "Synthetic earlier conversation" not in response.json()["html"]
     previous.refresh_from_db()
     assert previous.turn_count == 1
+
+
+@pytest.mark.django_db
+def test_follow_up_recreates_a_lost_session_with_prior_history(harness):
+    state, url = harness
+    _user, person, _household = make_member("lost-session")
+    connect_harness(person, base_url=url, token=TOKEN)
+    conversation = ask(person, "Remember this first question")
+    old_session = conversation.harness_session_id
+    state.sessions.pop(old_session)
+
+    conversation = ask(person, "Continue from before", conversation_id=conversation.pk)
+
+    assert conversation.messages.filter(
+        role=AiConversationMessage.Role.ASSISTANT, status=AiConversationMessage.Status.DONE,
+    ).count() == 2
+    assert conversation.harness_session_id and conversation.harness_session_id != old_session
+    assert len(state.session_creates) == 2
+    history = next(block for block in state.session_creates[-1]["context"] if block["title"] == "Conversation history")
+    assert "Remember this first question" in history["content"]
+    assert "synthetic-ok" in history["content"]
+    assert "Continue from before" not in history["content"]
+    assert state.session_prompts == ["Remember this first question", "Continue from before"]
+
+
+@pytest.mark.django_db
+def test_failed_replacement_does_not_leave_a_dead_session(harness):
+    state, url = harness
+    _user, person, _household = make_member("failed-replacement")
+    connect_harness(person, base_url=url, token=TOKEN)
+    conversation = ask(person, "First question")
+    state.sessions.clear()
+    state.create_http_error = {"status": 502}
+
+    conversation = ask(person, "Continue", conversation_id=conversation.pk)
+
+    assert not conversation.harness_session_id
+    assert len(state.session_creates) == 2
+    assert conversation.messages.order_by("pk").last().status == AiConversationMessage.Status.FAILED
+
+
+@pytest.mark.django_db
+def test_chat_retries_a_transient_poll_failure_before_session_deadline(harness, settings):
+    state, url = harness
+    _user, person, _household = make_member("poll-retry")
+    connect_harness(person, base_url=url, token=TOKEN)
+    state.running_polls = 1
+    state.session_get_errors = 1
+    settings.AGENT_HARNESS_SESSION_TIMEOUT_SECONDS = 5
+
+    conversation = ask(person, "Retry one failed poll", sleep=lambda _s: None)
+
+    assistant = conversation.messages.filter(role=AiConversationMessage.Role.ASSISTANT).get()
+    assert assistant.status == AiConversationMessage.Status.DONE
+    assert assistant.content == "synthetic-ok"
+    assert len(state.session_creates) == 1
+    assert state.requests.count(("GET", f"/api/v1/sessions/{conversation.harness_session_id}")) == 2
+
+
+@pytest.mark.django_db
+def test_follow_up_poll_failures_stop_at_the_deadline_without_reposting(harness, settings):
+    state, url = harness
+    _user, person, _household = make_member("poll-deadline")
+    connect_harness(person, base_url=url, token=TOKEN)
+    conversation = ask(person, "First question")
+    state.session_get_errors = 20
+    settings.AGENT_HARNESS_SESSION_TIMEOUT_SECONDS = 1
+    sleeps = []
+
+    ask(person, "Follow up", conversation_id=conversation.pk, sleep=sleeps.append, monotonic=lambda: sum(sleeps))
+
+    assert sum(sleeps) == 1
+    assert state.session_messages == ["Follow up"]
+    assert len(state.session_creates) == 1
+    assert conversation.messages.order_by("pk").last().status == AiConversationMessage.Status.FAILED

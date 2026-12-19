@@ -757,9 +757,14 @@ def test_a_harness_reconnect_also_needs_the_fresh_warning_before_files_are_read(
     conversation, attachment = _attach(person)
     process_pending_turns(sleep=no_sleep)
     before = _key(person)
+    send_message(person, "Queued before reconnect", conversation_id=conversation.pk, warned_provider=before)
     connect_harness(person, base_url=url, token=TOKEN)
     after = _key(person)
     assert after != before and after.split("@")[0] == before.split("@")[0] == "claude"
+    process_pending_turns(sleep=no_sleep)
+    assert len(state.session_creates) == 2
+    assert "Read my budget." not in str(state.session_creates[-1])
+    assert "synthetic-ok" not in str(state.session_creates[-1])
     assert not read_attachment(person, conversation.pk, after, {"attachment_id": attachment.pk}).ok
     assert attachment_context(person, conversation, after) is None
     html = client.get(f"{reverse('chat')}?c={conversation.pk}").content.decode()

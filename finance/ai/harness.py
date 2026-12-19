@@ -200,6 +200,7 @@ def run_session(
     context=None,
     end_user="",
     tool_budget=None,
+    retry_polls=False,
 ):
     payload = {
         "prompt": prompt,
@@ -232,6 +233,7 @@ def run_session(
         token,
         session_id,
         created,
+        retry_polls=retry_polls,
         tool_runner=tool_runner,
         sleep=sleep,
         monotonic=monotonic,
@@ -265,31 +267,12 @@ def unlink_end_user_login(base_url, token, end_user, backend):
     return json_request(_login_url(base_url, end_user, backend), token=token, method="DELETE")
 
 
-def send_session_message(
-    base_url,
-    token,
-    session_id,
-    content,
-    *,
-    tool_runner=None,
-    sleep=None,
-    monotonic=None,
-    tool_budget=None,
-):
+def post_session_message(base_url, token, session_id, content):
     json_request(
         _url(base_url, f"api/v1/sessions/{session_id}/messages"),
         token=token,
         method="POST",
         body={"content": content},
-    )
-    return wait_for_session(
-        base_url,
-        token,
-        session_id,
-        tool_runner=tool_runner,
-        sleep=sleep,
-        monotonic=monotonic,
-        tool_budget=tool_budget,
     )
 
 
@@ -308,6 +291,7 @@ def wait_for_session(
     session_id,
     session=None,
     *,
+    retry_polls=False,
     tool_runner=None,
     sleep=None,
     monotonic=None,
@@ -323,7 +307,17 @@ def wait_for_session(
     deadline = clock() + timeout
     delay = _POLL_INITIAL_DELAY_SECONDS
     path = f"api/v1/sessions/{session_id}"
-    current = session if session is not None else json_request(_url(base_url, path), token=token)
+
+    def poll():
+        try:
+            return json_request(_url(base_url, path), token=token)
+        except HarnessHttpError as exc:
+            if not retry_polls or not (exc.status == 0 or 500 <= exc.status < 600):
+                raise
+            # The session may still be running. Use the same backoff and deadline.
+            return {}
+
+    current = session if session is not None else poll()
     while True:
         status = str(current.get("status") or "")
         if status in {"done", "failed", "cancelled"}:
@@ -334,11 +328,12 @@ def wait_for_session(
             )
             if answered:
                 delay = _POLL_INITIAL_DELAY_SECONDS
-        if clock() >= deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
             return ProviderResult(ok=False, failure_code=UNAVAILABLE, session_id=session_id, session_open=True)
-        sleeper(delay)
+        sleeper(min(delay, remaining))
         delay = min(delay * 2, _POLL_MAX_DELAY_SECONDS)
-        current = json_request(_url(base_url, path), token=token)
+        current = poll() if clock() < deadline else {}
 
 
 def _answer_tool_calls(base_url, token, session_id, tool_runner, *, deadline=None, clock=None, tool_budget=None):

@@ -21,8 +21,8 @@ from .harness import (
     list_backends,
     local_model_parked,
     model_status,
+    post_session_message,
     run_session,
-    send_session_message,
     wait_for_session,
     warm_local_model,
 )
@@ -725,32 +725,36 @@ def _run(
         _inference_event(person, connection, chosen, feature, phase="started")
     try:
         if follow_up and session_id:
-            if context:
-                add_session_context(connection.base_url, token, session_id, context)
-            result = send_session_message(
-                connection.base_url,
-                token,
-                session_id,
-                prompt,
-                tool_runner=runner,
-                sleep=sleep,
-                monotonic=monotonic,
-                tool_budget=tool_budget,
-            )
-        elif session_id:
+            try:
+                if context:
+                    add_session_context(connection.base_url, token, session_id, context)
+                post_session_message(connection.base_url, token, session_id, prompt)
+            except HarnessHttpError as exc:
+                # Only replace a missing session before it accepted the prompt. A later
+                # poll or tool failure must never replay the question.
+                if exc.status != 404:
+                    raise
+                session_id = ""
+                track_session("")
+        if session_id:
             result = wait_for_session(
                 connection.base_url,
                 token,
                 session_id,
+                retry_polls=use_chat,
                 tool_runner=runner,
                 sleep=sleep,
                 monotonic=monotonic,
                 tool_budget=tool_budget,
             )
         else:
+            if history:
+                transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history)
+                context = [*(context or ()), {"title": "Conversation history", "content": transcript}]
             result = run_session(
                 connection.base_url,
                 token,
+                retry_polls=use_chat,
                 prompt=prompt,
                 backend=chosen,
                 project=None if tools_only else project,

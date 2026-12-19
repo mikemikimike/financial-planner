@@ -23,7 +23,6 @@ from ..ai.services import (
 )
 from ..ai.tools import INSTRUCTION_CONTEXT, default_tools
 from ..ai.types import (
-    API_KINDS,
     APP_TOOLS_ONLY_UNSUPPORTED,
     AUTHORIZATION_REQUIRED,
     LIMIT_REACHED,
@@ -547,7 +546,7 @@ def answer_turn(turn, *, sleep=None, monotonic=None):
         follow_up=follow_up,
         on_tool=on_tool,
         allow_tool=allow_tool,
-        history=_api_history(conversation, question) if history_held and connection.kind in API_KINDS else (),
+        history=_chat_history(conversation, question) if history_held else (),
         tool_budget=tool_budget,
         # The connection the tools (and the attachment provider key) were bound to above.
         connection=connection,
@@ -625,8 +624,8 @@ def _new_conversation(person, backend):
     )
 
 
-def _api_history(conversation, question):
-    """Earlier turns, resent on every request: an API-key backend keeps no session."""
+def _chat_history(conversation, question):
+    """Earlier turns for a new harness session or a stateless API-key request."""
     query = conversation.messages.filter(
         role__in=(AiConversationMessage.Role.USER, AiConversationMessage.Role.ASSISTANT),
         status=AiConversationMessage.Status.DONE,

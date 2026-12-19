@@ -117,6 +117,7 @@ def test_harness_session_is_not_resumed_once_a_used_account_is_out_of_sight(harn
     _b, member, _ = make_member("member", household=household, policy=current_policy())
     connect_harness(member, base_url=url, token=TOKEN)
     shared = checking(owner, household, "Synthetic shared checking")
+    state.session_answer = "Previously visible balance"
     conversation = _ask_with_tool(state, member, shared, "Show the shared rows")
     old_session = conversation.harness_session_id
     assert old_session and shared.pk in conversation.used_account_ids
@@ -128,6 +129,8 @@ def test_harness_session_is_not_resumed_once_a_used_account_is_out_of_sight(harn
 
     assert ("POST", f"/api/v1/sessions/{old_session}/messages") not in state.requests
     assert len(state.session_creates) == creates_before + 1
+    assert "Show the shared rows" not in str(state.session_creates[-1])
+    assert "Previously visible balance" not in str(state.session_creates[-1])
     assert not AiConversation.objects.filter(pk=conversation.pk).exists()
 
 
